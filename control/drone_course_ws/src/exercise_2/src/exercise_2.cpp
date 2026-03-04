@@ -28,6 +28,8 @@
 
 
 #include <exercise_2/exercise_2.hpp>
+#include <algorithm>
+#include <future>
 
 namespace drone_course
 {
@@ -78,25 +80,45 @@ DroneCourseExercise2::~DroneCourseExercise2() {}
 
 void DroneCourseExercise2::timer_callback()
 {
+  static int total_waypoints = 0;
+
   if (!path_received_) {
     // (TODO) Exercise 1: Send the request and process the path message
     path_service_request_ = std::make_shared<drone_course_msgs::srv::RequestPath::Request>();
     rclcpp::Client<drone_course_msgs::srv::RequestPath>::SharedFuture future =
       path_service_client_->async_send_request(path_service_request_).future.share();
-    future.wait();
-    std::vector<drone_course_msgs::msg::Point> path = future.get()->path;
-    if (path.size() > 0) {
+    const auto status = future.wait_for(std::chrono::seconds(1));
+
+    if (status != std::future_status::ready) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Timeout waiting for /request_path response");
+      return;
+    }
+
+    path_service_response_ = future.get();
+    std::vector<drone_course_msgs::msg::Point> path = path_service_response_->path;
+    if (!path.empty()) {
       RCLCPP_INFO(this->get_logger(), "Path received successfully");
       // Process the received path here
-      for (size_t i = 0; i < path.size(); i++) {
+      const size_t max_points = path_.size() / 3;
+      const size_t points_to_copy = std::min(path.size(), max_points);
+      for (size_t i = 0; i < points_to_copy; ++i) {
         path_[3 * i] = path[i].x;
         path_[3 * i + 1] = path[i].y;
         path_[3 * i + 2] = path[i].z;
       }
+      total_waypoints = static_cast<int>(points_to_copy);
       path_received_ = true;
     } else {
       RCLCPP_ERROR(this->get_logger(), "Failed to get path");
+      return;
     }
+  }
+
+  if (total_waypoints == 0) {
+    RCLCPP_WARN(this->get_logger(), "No valid path points available");
+    return;
   }
 
   // Check if control mode is set, if not, call service
@@ -110,15 +132,23 @@ void DroneCourseExercise2::timer_callback()
 
     // TODO(Exercise 1): Send control mode service request
     rclcpp::Client<as2_msgs::srv::SetControlMode>::SharedFuture future =
-      control_mode_service_client_->async_send_request(
-      control_mode_request).future.share();
-    future.wait();
+      control_mode_service_client_->async_send_request(control_mode_request).future.share();
+    const auto status = future.wait_for(std::chrono::seconds(1));
+
+    if (status != std::future_status::ready) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Timeout waiting for /drone0/controller/set_control_mode response");
+      return;
+    }
+    
     as2_msgs::srv::SetControlMode::Response::SharedPtr response = future.get();
     if (response->success) {
       RCLCPP_INFO(this->get_logger(), "Control mode set successfully");
       control_mode_set_ = true;
     } else {
       RCLCPP_ERROR(this->get_logger(), "Failed to set control mode");
+      return;
     }
   }
 
@@ -140,9 +170,36 @@ void DroneCourseExercise2::timer_callback()
     position_error_z);
 
   // TODO(Exercise 2): Compute velocity commands
-  double velocity_x = 0.0;
-  double velocity_y = 0.0;
-  double velocity_z = 0.0;
+  constexpr double kp = 0.75;
+  constexpr double ki = 0.005;
+  constexpr double kd = 0.12;
+
+  static double integral_error_x = 0.0;
+  static double integral_error_y = 0.0;
+  static double integral_error_z = 0.0;
+
+  static double previous_error_x = 0.0;
+  static double previous_error_y = 0.0;
+  static double previous_error_z = 0.0;
+
+  integral_error_x += position_error_x * dt_;
+  integral_error_y += position_error_y * dt_;
+  integral_error_z += position_error_z * dt_;
+
+  double derivative_error_x = (position_error_x - previous_error_x) / dt_;
+  double derivative_error_y = (position_error_y - previous_error_y) / dt_;
+  double derivative_error_z = (position_error_z - previous_error_z) / dt_;
+
+  double velocity_x =
+    kp * position_error_x + ki * integral_error_x + kd * derivative_error_x;
+  double velocity_y =
+    kp * position_error_y + ki * integral_error_y + kd * derivative_error_y;
+  double velocity_z =
+    kp * position_error_z + ki * integral_error_z + kd * derivative_error_z;
+
+  previous_error_x = position_error_x;
+  previous_error_y = position_error_y;
+  previous_error_z = position_error_z;
 
   // Generate motion reference command
   geometry_msgs::msg::TwistStamped velocity_msg;
@@ -161,7 +218,7 @@ void DroneCourseExercise2::timer_callback()
 
   if (position_error_norm < 0.2) {
     RCLCPP_INFO(this->get_logger(), "Drone has reach the target position");
-    path_index_ = (path_index_ + 1) % (path_.size() / 3);
+    path_index_ = (path_index_ + 1) % total_waypoints;
   }
 }
 

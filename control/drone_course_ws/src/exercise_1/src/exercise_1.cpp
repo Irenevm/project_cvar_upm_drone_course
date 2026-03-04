@@ -28,6 +28,8 @@
 
 
 #include <exercise_1/exercise_1.hpp>
+#include <algorithm>
+#include <future>
 
 namespace drone_course
 {
@@ -52,7 +54,11 @@ DroneCourseExercise1::DroneCourseExercise1(
   // Bind suscription to callback: state_subscription_callback
   // Use best effort QoS
 
-  // pose_sub_ = ...
+  pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+    "/drone0/self_localization/pose",
+    best_effort_qos,
+    std::bind(&DroneCourseExercise1::state_subscription_callback, this, std::placeholders::_1)
+);
 
   // Publishers
 
@@ -61,7 +67,10 @@ DroneCourseExercise1::DroneCourseExercise1(
   // Message type: geometry_msgs::msg::PoseStamped
   // Use reliable QoS
 
-  // pose_pub_ = ...
+  pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>(
+    "/drone0/motion_reference/pose",
+    reliable_qos
+);
 
   // Services clients
 
@@ -69,13 +78,17 @@ DroneCourseExercise1::DroneCourseExercise1(
   // TODO(Exercise 1): Create service client for control mode
   // Create service client for: /drone0/controller/set_control_mode
   // Service type: as2_msgs/srv/SetControlMode
-  // control_mode_service_client_ = ...
+  control_mode_service_client_ = this->create_client<as2_msgs::srv::SetControlMode>(
+    "/drone0/controller/set_control_mode"
+);
 
   // Path Service Client
   // TODO(Exercise 1): Create service client to get the path
   // Create service client for: /request_path
   // Service type: drone_course_msgs/srv/RequestPath
-  // path_service_client_ = ...
+   path_service_client_ = this->create_client<drone_course_msgs::srv::RequestPath>(
+    "/request_path"
+);
 
   // Timers
   double timer_freq = 100.0;
@@ -94,12 +107,24 @@ DroneCourseExercise1::~DroneCourseExercise1() {}
 void DroneCourseExercise1::timer_callback()
 {
   if (!path_received_) {
+
     // (TODO) Exercise 1: Send the request and process the path message
     // path_service_request_ = std::make_shared<drone_course_msgs::srv::RequestPath::Request>();
     // rclcpp::Client<drone_course_msgs::srv::RequestPath>::SharedFuture future =
     //  path_service_client_->async_send_request(path_service_request_).future.share();
     // future.wait();
+     path_service_request_ = std::make_shared<drone_course_msgs::srv::RequestPath::Request>();
+    rclcpp::Client<drone_course_msgs::srv::RequestPath>::SharedFuture future =
+      path_service_client_->async_send_request(path_service_request_).future.share();
+    const auto status = future.wait_for(std::chrono::seconds(1));
 
+
+    if (status != std::future_status::ready) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Timeout waiting for /request_path response");
+      return;
+    }
     // Get the service response and process the path
     // std::vector<drone_course_msgs::msg::Point> path = ...
     // if (path.size() > 0) {
@@ -108,6 +133,21 @@ void DroneCourseExercise1::timer_callback()
     // } else {
     //   RCLCPP_ERROR(this->get_logger(), "Failed to get path");
     // }
+    path_service_response_ = future.get();
+    std::vector<drone_course_msgs::msg::Point> path = path_service_response_->path;
+    if (!path.empty()) {
+      RCLCPP_INFO(this->get_logger(), "Path received successfully");
+      const size_t max_points = path_.size() / 3;
+      const size_t points_to_copy = std::min(path.size(), max_points);
+      for (size_t i = 0; i < points_to_copy; ++i) {
+        path_[3 * i] = path[i].x;
+        path_[3 * i + 1] = path[i].y;
+        path_[3 * i + 2] = path[i].z;
+      }
+      path_received_ = true;
+    } else {
+      RCLCPP_ERROR(this->get_logger(), "Failed to get path");
+    }
   }
 
   // Check if control mode is set, if not, call service
@@ -119,11 +159,22 @@ void DroneCourseExercise1::timer_callback()
     control_mode_request->control_mode.reference_frame =
       as2_msgs::msg::ControlMode::LOCAL_ENU_FRAME;
 
-    // TODO(Exercise 1): Send control mode service request
-    // rclcpp::Client<as2_msgs::srv::SetControlMode>::SharedFuture future =
-    //  control_mode_service_client_->async_send_request(
-    //   control_mode_request).future.share();
-    // future.wait();
+  // TODO(Exercise 1): Send control mode service request --OK
+  // rclcpp::Client<as2_msgs::srv::SetControlMode>::SharedFuture future =
+  //  control_mode_service_client_->async_send_request(
+  //   control_mode_request).future.share();
+  // future.wait();
+    rclcpp::Client<as2_msgs::srv::SetControlMode>::SharedFuture future =
+      control_mode_service_client_->async_send_request(control_mode_request).future.share();
+    const auto status = future.wait_for(std::chrono::seconds(1));
+
+
+    if (status != std::future_status::ready) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Timeout waiting for /drone0/controller/set_control_mode response");
+      return;
+    }
 
     // Get the service response and process the path
     // as2_msgs::srv::SetControlMode::Response::SharedPtr response = ...
@@ -133,6 +184,13 @@ void DroneCourseExercise1::timer_callback()
     // } else {
     //   RCLCPP_ERROR(this->get_logger(), "Failed to set control mode");
     // }
+    as2_msgs::srv::SetControlMode::Response::SharedPtr response = future.get();
+    if (response->success) {
+      RCLCPP_INFO(this->get_logger(), "Control mode set successfully");
+      control_mode_set_ = true;
+    } else {
+      RCLCPP_ERROR(this->get_logger(), "Failed to set control mode");
+    }
   }
 
   // Desired position reference
@@ -165,12 +223,17 @@ void DroneCourseExercise1::timer_callback()
     position_error_z);
 
   if (pose_pub_) {
-    // TODO(Exercise 1): Publish the genereted position motion reference command
+   // TODO(Exercise 1): Publish the genereted position motion reference command 
+    pose_pub_->publish(position_msg);
   }
 
   if (position_error_norm < 0.2) {
     RCLCPP_INFO(this->get_logger(), "Drone has reach the target position");
-    // TODO(Exercise 1): Update path index to complete the circuit
+  // TODO(Exercise 1): Update path index to complete the circuit
+    ++path_index_;
+    if (path_index_ == 4) {
+      path_index_ = 0;
+    }
   }
 }
 
